@@ -893,6 +893,26 @@ async function fillFromPages(cards) {
   console.log(`Descriptions: ${goodTexts.length} filled; photos: ${goodPhotos.length} found on ${todo.length} pages, ${cards.filter(c => c.image).length} cards have one`);
 }
 
+// ─── Markets ──────────────────────────────────────────────────────────────
+// Index values for the header line. Kommersant prints all three in its page;
+// Yahoo covers the two US ones if that fails; else the last known stay.
+async function fetchMarkets(previous) {
+  const want = [["МосБиржа", /"IMOEX",\{[^}]*\},(-?[\d.]+),(-?[\d.]+)/], ["S&P 500", /"S&P 500",\{[^}]*\},(-?[\d.]+),(-?[\d.]+)/, "^GSPC"], ["NASDAQ", /"NASDAQ[^"]*",\{[^}]*\},(-?[\d.]+),(-?[\d.]+)/, "^IXIC"]];
+  let page = "";
+  try { page = (await (await fetchWithTimeout("https://www.kommersant.ru/", { headers: { "User-Agent": "Mozilla/5.0" } }, 9000)).text()).replace(/\\u0026/g, "&"); } catch {}
+  const out = await Promise.all(want.map(async ([name, re, yahoo]) => {
+    const m = page.match(re);
+    if (m && +m[1] > 0) return { name, value: +m[1], change: +(100 * m[2] / (m[1] - m[2])).toFixed(2) };
+    if (yahoo) try {
+      const q = (await (await fetchWithTimeout("https://query1.finance.yahoo.com/v8/finance/chart/" + encodeURIComponent(yahoo) + "?range=1d&interval=1d", { headers: { "User-Agent": "Mozilla/5.0" } }, 8000)).json()).chart.result[0].meta;
+      if (q.regularMarketPrice > 0) return { name, value: q.regularMarketPrice, change: +(q.regularMarketChangePercent || 0).toFixed(2) };
+    } catch {}
+    return (previous || []).find(x => x.name === name);
+  }));
+  console.log(`Markets: ${out.filter(Boolean).map(x => `${x.name} ${x.value} (${x.change}%)`).join(", ") || "none"}`);
+  return out.filter(Boolean);
+}
+
 async function main() {
   console.log(`[${new Date().toISOString()}] Fetching ${SOURCES.length} sources...`);
 
@@ -932,9 +952,9 @@ async function main() {
   allItems = [...bestByTitle.values()];
   console.log(`Total unique items: ${allItems.length}`);
 
-  let previous = [];
+  let previous = [], oldMarkets = [];
   if (existsSync(OUT_PATH)) {
-    try { previous = JSON.parse(await readFile(OUT_PATH, "utf-8")).cards || []; } catch {}
+    try { const was = JSON.parse(await readFile(OUT_PATH, "utf-8")); previous = was.cards || []; oldMarkets = was.markets || []; } catch {}
   }
   // Cards stamped "local" only because the model was unavailable: check them by keywords.
   for (const c of previous) {
@@ -1148,6 +1168,7 @@ async function main() {
     categories: CATEGORIES,
     digests,
     trending,
+    markets: await fetchMarkets(oldMarkets),
     cards: merged,
   };
 
