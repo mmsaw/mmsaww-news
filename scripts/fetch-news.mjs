@@ -528,12 +528,37 @@ function parseRSSXML(xml, src) {
     // any feed can serve an archive item, and one that does shouldn't be able
     // to put July on today's front page.
     if (dateReliable && isStale(date, src)) continue;
+    const pic = block.match(/<(?:enclosure|media:content|media:thumbnail)\b[^>]*\burl=["']([^"']+)["'][^>]*>/i);
+    const image = pic && !/type=["'](?:audio|video)/i.test(pic[0]) ? photoUrl(pic[1], link) : "";
     out.push({
       title, description: desc, link, date: date.toISOString(), dateReliable,
       sourceName: src.name, sourceCountry: src.country, tag: src.tag || null,
+      ...(image ? { image } : {}),
     });
   }
   return out;
+}
+
+// ─── Photos ───────────────────────────────────────────────────────────────
+// Only the address is stored; the picture itself stays with the publisher.
+const BAD_PHOTO = /logo|avatar|sprite|pixel|counter|placeholder|SocialPics|html-to-img|\/share\/publication|\/open-graph\/|\.(?:svg|gif)(?:$|\?)/i;
+function photoUrl(u, base) {
+  if (!u) return "";
+  try { u = new URL((u||"").replace(/&amp;/g,"&").trim(), base).href.replace(/^http:/, "https:"); } catch { return ""; }
+  if (!u.startsWith("https:") || u.length > 600 || BAD_PHOTO.test(u)) return "";
+  return u
+    .replace(/ichef\.bbci\.co\.uk\/(?:ace\/)?(?:news\/\d+\/branded_\w+|(?:branded_\w+|standard|ws)\/\d+)\/(?:cpsprodpb\/)?/, "ichef.bbci.co.uk/ace/standard/800/cpsprodpb/")   // no logo strip, phone-sized
+    .replace(/(kommersant\.ru\/Issues\.photo.*?_)t\d+(_\d+\.jpg)/i, "$1t257$2")
+    .replace(/(rbk\.ru\/v6_top_pics\/)(?:resized\/\d+xH\/)?(media\/img\/[\w/]+)\.(?:jpeg|webp)$/, "$1resized/800xH/$2.webp")
+    .replace(/(aljazeera\.com\/wp-content\/.*?)\?.*$/, "$1?resize=900%2C600&quality=75");
+}
+function pagePhoto(html, link) {
+  const body = html.replace(/\\\//g, "/");
+  // These outlets put a branded title card in og:image; take the photo from the article instead.
+  if (/kommersant\.ru/.test(link)) return photoUrl(body.match(/https:\/\/i[a-z0-9]+\.kommersant\.ru\/Issues\.photo2?\/[^\s"'<>]+_t257_\d+\.jpg/)?.[0], link);
+  if (/76\.ru/.test(link)) return photoUrl(body.match(/https:\/\/[a-z0-9]+\.hsmedia\.ru\/[^\s"'<>,]+\/1312x\d{3}_[^\s"'<>,]+/)?.[0], link);
+  if (/\brbc\.ru/.test(link)) return photoUrl(body.match(/https:\/\/s0\.rbk\.ru\/v6_top_pics\/resized\/\d+xH\/media\/img\/[\w/]+\.webp/)?.[0], link);
+  return photoUrl(metaContent(html, ["og:image", "og:image:url", "twitter:image"]), link);
 }
 
 const MAX_PER_SOURCE = 25;
@@ -565,7 +590,9 @@ async function fetchSource(src) {
   const best = new Map();
   for (const it of settled.flatMap(r => r.status === "fulfilled" ? r.value : [])) {
     const key = normTitle(it.title) || it.link;
-    if (!best.has(key) || score(it) > score(best.get(key))) best.set(key, it);
+    const had = best.get(key), image = it.image || had?.image;
+    const keep = !had || score(it) > score(had) ? it : had;
+    best.set(key, image ? { ...keep, image } : keep);
   }
   const items = [...best.values()]
     .sort((a,b) => score(b) - score(a) || new Date(b.date) - new Date(a.date))
@@ -794,6 +821,7 @@ function absorb(a, b) {
   a.raw = [...(a.raw||[]), ...(b.raw||[]).filter(r => !links.has(r.link))].slice(0, 8);
   if (/news\.google\.com/i.test(a.link||"") && !/news\.google\.com/i.test(b.link||"")) a.link = b.link;
   if (!a.entity && b.entity) a.entity = b.entity;
+  if (!a.image && b.image) a.image = b.image;
   if (normTitle(a.description||"") === normTitle(a.title||"") && b.description && normTitle(b.description) !== normTitle(b.title||"")) a.description = b.description;
 }
 
@@ -825,7 +853,7 @@ function mergeSimilar(list) {
 // ─── Descriptions ─────────────────────────────────────────────────────────
 // A front-page scrape gives only the headline. Take the lead from the article
 // itself, a limited number per run; failures leave the card as it was.
-const DESC_PER_RUN = 80;
+const PAGES_PER_RUN = 400;
 const noDesc = c => !c.description || normTitle(c.description).startsWith(normTitle(c.title).slice(0, 60)) && c.description.length < c.title.length + 40;
 function metaContent(html, names) {
   for (const tag of html.match(/<meta\b[^>]*>/gi) || []) {
@@ -835,27 +863,34 @@ function metaContent(html, names) {
   }
   return "";
 }
-async function fillDescriptions(cards) {
-  const todo = cards.filter(c => noDesc(c) && !c.descTried && /^https?:/.test(c.link||"") && !/news\.google\.com/i.test(c.link)).slice(0, DESC_PER_RUN);
-  const found = [];
-  for (let i = 0; i < todo.length; i += 8) {
-    await Promise.all(todo.slice(i, i + 8).map(async c => {
+async function fillFromPages(cards) {
+  const wants = c => !c.image || noDesc(c) && !c.descTried;
+  const todo = cards.filter(c => !c.pageTried && wants(c) && /^https?:/.test(c.link||"") && !/news\.google\.com/i.test(c.link)).slice(0, PAGES_PER_RUN);
+  const texts = [], photos = [];
+  const queue = [...todo];
+  await Promise.all(Array.from({ length: 12 }, async () => {
+    for (let c; (c = queue.shift());) {
       try {
         const res = await fetchWithTimeout(c.link, { headers: { "User-Agent": "Mozilla/5.0" } }, 7000);
-        c.descTried = 1;
-        if (!res.ok || !/html/i.test(res.headers.get("content-type") || "")) return;
-        const buf = await res.arrayBuffer();
+        c.pageTried = c.descTried = 1;
+        if (!res.ok || !/html/i.test(res.headers.get("content-type") || "")) continue;
+        const buf = await Promise.race([res.arrayBuffer(), new Promise((_, no) => setTimeout(() => no(new Error("slow page")), 7000))]);
         const cs = (res.headers.get("content-type") || "").match(/charset=([\w-]+)/i)?.[1] || "utf-8";
-        const d = metaContent(new TextDecoder(cs).decode(buf), ["og:description", "description"]);
-        if (d.length >= 40 && normTitle(d) !== normTitle(c.title)) found.push([c, d.slice(0, 350)]);
-      } catch { /* the card keeps its headline */ }
-    }));
-  }
-  // The same text on several pages is the site's slogan, not a lead.
-  const times = new Map(); found.forEach(([, d]) => times.set(d, (times.get(d) || 0) + 1));
-  const good = found.filter(([, d]) => times.get(d) === 1);
-  good.forEach(([c, d]) => { c.description = d; delete c.description_ru; });
-  console.log(`Descriptions: ${good.length} of ${todo.length} filled`);
+        const html = new TextDecoder(cs).decode(buf);
+        if (noDesc(c)) {
+          const d = metaContent(html, ["og:description", "description"]);
+          if (d.length >= 40 && normTitle(d) !== normTitle(c.title)) texts.push([c, d.slice(0, 350)]);
+        }
+        if (!c.image) { const u = pagePhoto(html, c.link); if (u) photos.push([c, u]); }
+      } catch { /* the card stays as it was */ }
+    }
+  }));
+  // The same text or picture on several pages is the site's own, not the story's.
+  const once = list => { const n = new Map(); list.forEach(([, v]) => n.set(v, (n.get(v) || 0) + 1)); return list.filter(([, v]) => n.get(v) === 1); };
+  const goodTexts = once(texts), goodPhotos = once(photos);
+  goodTexts.forEach(([c, d]) => { c.description = d; delete c.description_ru; });
+  goodPhotos.forEach(([c, u]) => { c.image = u; });
+  console.log(`Descriptions: ${goodTexts.length} filled; photos: ${goodPhotos.length} found on ${todo.length} pages, ${cards.filter(c => c.image).length} cards have one`);
 }
 
 async function main() {
@@ -890,7 +925,9 @@ async function main() {
   for (const it of allItems) {
     const key = normTitle(it.title) || it.link;
     const prev = bestByTitle.get(key);
-    if (!prev || variantScore(it) > variantScore(prev)) bestByTitle.set(key, it);
+    const image = it.image || prev?.image;
+    const keep = !prev || variantScore(it) > variantScore(prev) ? it : prev;
+    bestByTitle.set(key, image ? { ...keep, image } : keep);
   }
   allItems = [...bestByTitle.values()];
   console.log(`Total unique items: ${allItems.length}`);
@@ -946,6 +983,7 @@ async function main() {
         description: g[0].description,
         cat, bucket, entity: g.map(x=>x.entity).find(Boolean) || "",
         ...(g.some(x => x.ai) ? { ai: 1 } : {}),
+        ...(g.some(x => x.image) ? { image: g.map(x => x.image).find(Boolean) } : {}),
         date: latest.date,
         dateReliable: latest.dateReliable !== false,
         sources, link: g[0].link,
@@ -1016,6 +1054,8 @@ async function main() {
       if (noDesc(c) && !noDesc(prev)) { c.description = prev.description; c.description_ru = prev.description_ru; }
       else if (!c.description_ru && prev.description_ru && c.description === prev.description) c.description_ru = prev.description_ru;
       if (prev.descTried) c.descTried = 1;
+      if (prev.pageTried) c.pageTried = 1;
+      if (prev.image) c.image = prev.image;
       if (prev.ai && !c.ai) { c.ai = 1; c.cat = prev.cat; c.bucket = prev.bucket; if (!c.entity) c.entity = prev.entity; }
       if (prev.dateReliable && !c.dateReliable) { c.date = prev.date; c.dateReliable = true; }
     }
@@ -1051,7 +1091,7 @@ async function main() {
     .sort((a,b) => new Date(b.firstSeenAt) - new Date(a.firstSeenAt));
   console.log(`Merged: ${merged.length} cards (from ${previous.length} previous + ${cards.length} fresh)`);
 
-  await fillDescriptions(merged);
+  await fillFromPages(merged);
 
   // Digests run BEFORE translation — only 5 Groq calls total, and they get
   // priority on the rate-limit budget while it's freshest. Translation
