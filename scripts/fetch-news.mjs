@@ -249,7 +249,8 @@ const cdata = s => (s||"").replace(/<!\[CDATA\[|\]\]>/g,"").trim();
 const decodeEntitiesServer = s => (s||"")
   .replace(/&amp;/g,"&")
   .replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"')
-  .replace(/&#39;/g,"'").replace(/&nbsp;/g," ").replace(/&#(\d+);/g,(_,n)=>String.fromCharCode(n));
+  .replace(/&#39;/g,"'").replace(/&nbsp;/g," ").replace(/&#(\d+);/g,(_,n)=>String.fromCharCode(n))
+  .replace(/&(laquo|raquo|mdash|ndash|hellip|ldquo|rdquo|bdquo|lsquo|rsquo|apos|rub|deg|times|shy);/g, (_, n) => ({laquo:"«",raquo:"»",mdash:"—",ndash:"–",hellip:"…",ldquo:"“",rdquo:"”",bdquo:"„",lsquo:"‘",rsquo:"’",apos:"'",rub:"₽",deg:"°",times:"×",shy:""})[n]);
 const strip = s => decodeEntitiesServer(s||"").replace(/<[^>]+>/g," ").replace(/\s{2,}/g," ").trim();
 
 function extractDateFromUrl(url) {
@@ -388,7 +389,7 @@ function groupArticles(items) {
     const g = [items[i]]; used.add(i);
     for (let j = i+1; j < items.length; j++) {
       if (used.has(j)) continue;
-      if (jaccard(items[i].title, items[j].title) >= 0.35) { g.push(items[j]); used.add(j); }
+      if (jaccard(items[i].title, items[j].title) >= 0.5) { g.push(items[j]); used.add(j); }
     }
     groups.push(g);
   }
@@ -536,6 +537,7 @@ function parseRSSXML(xml, src) {
 }
 
 const MAX_PER_SOURCE = 25;
+const MAX_STORIES_PER_CAT = 200;
 async function fetchSource(src) {
   const urlList = src.urls || [];
   const jinaUrls = urlList.filter(u => u.startsWith("JINA:")).map(u => u.slice(5));
@@ -618,6 +620,42 @@ async function classifyBatchGroq(items) {
   try { return JSON.parse(m[0]); } catch { return null; }
 }
 
+const VALID_CATS = new Set(["geopolitics","finance","tech","lifestyle","local","other"]);
+const CAT_ALIAS  = { science:"tech", sports:"lifestyle", sport:"lifestyle", culture:"lifestyle", world:"geopolitics", economy:"finance", business:"finance" };
+const cleanCat = c => VALID_CATS.has(c) ? c : (CAT_ALIAS[c] || null);
+
+// Without the model, a city outlet's story counts as local only if it says so:
+// these outlets republish plenty of federal and world news.
+const LOCAL_RE = {
+  "Ярославль": /ярослав|рыбинск|тутаев|переслав|углич|ростов[а-яё]* велик|данилов|гаврилов.?ям|мышкин|любим[а-яё]* район|некрасовск|волжск[а-яё]* набережн/i,
+  "Москва":    /москв|москов|столиц|столичн|собянин|мцд|мцк|мкад|метро|зеленоград|троицк|вднх|подмосков|лужник|московск/i,
+};
+function fallbackCat(it) {
+  const text = it.title + " " + (it.description || "");
+  if (it.tag && (LOCAL_RE[it.tag]?.test(text) || /mos\.ru\/(?:news|mayor)/i.test(it.link))) return "local";
+  return categorizeFallback(it.title, it.description);
+}
+
+// Stories the model has already judged keep their category, so the hourly
+// quota goes to new ones instead of re-reading the whole feed every run.
+async function categorizeItems(items, previous) {
+  const known = new Map();
+  for (const c of previous) {
+    if (!(c.ai || c.entity) || !cleanCat(c.cat)) continue;
+    for (const t of [c.title, ...(c.raw || []).map(x => x.title)]) known.set(normTitle(t || ""), c);
+  }
+  const done = [], fresh = [];
+  for (const it of items) {
+    const c = known.get(normTitle(it.title));
+    if (c) done.push({ ...it, cat: cleanCat(c.cat), entity: c.entity || "", ai: true });
+    else fresh.push(it);
+  }
+  const judged = fresh.length ? await categorizeWithAI(fresh) : [];
+  const byAI = judged.filter(x => x.ai).length;
+  console.log(`Categories: ${done.length} reused, ${byAI} by AI, ${judged.length - byAI} by keywords`);
+  return [...done, ...judged];
+}
+
 async function categorizeWithAI(rawItems) {
   // Tag-based sources (Ярославль/Москва) now go through the SAME
   // classifier as everything else — the model judges whether each item is
@@ -627,7 +665,7 @@ async function categorizeWithAI(rawItems) {
   // real check beyond a narrow keyword blocklist, which is exactly what
   // let generic national content flood the Ярославль/Москва tabs.
   const BATCH = 30;
-  const catMap = {}, entMap = {};
+  const catMap = {}, entMap = {}, aiMap = {};
   const batches = [];
   for (let i = 0; i < rawItems.length; i += BATCH) batches.push({ offset:i, items: rawItems.slice(i,i+BATCH) });
 
@@ -647,12 +685,13 @@ async function categorizeWithAI(rawItems) {
       const result = await classifyBatchGroq(items);
       if (result) {
         result.forEach(r => {
-          if (typeof r.i === "number" && r.cat) { catMap[offset+r.i] = r.cat; entMap[offset+r.i] = r.ent || ""; }
+          const cat = cleanCat(r.cat);
+          if (typeof r.i === "number" && cat) { catMap[offset+r.i] = cat; entMap[offset+r.i] = r.ent || ""; aiMap[offset+r.i] = true; }
         });
       }
       items.forEach((it, bi) => {
         const idx = offset + bi;
-        if (!catMap[idx]) catMap[idx] = it.tag ? "local" : categorizeFallback(it.title, it.description);
+        if (!catMap[idx]) catMap[idx] = fallbackCat(it);
       });
     }));
     if (w + WAVE_SIZE < batches.length) await new Promise(r => setTimeout(r, 8000));
@@ -661,7 +700,7 @@ async function categorizeWithAI(rawItems) {
   return rawItems.map((it, idx) => {
     const cat = catMap[idx];
     if (!cat) return null;
-    return { ...it, cat, entity: entMap[idx] || "" };
+    return { ...it, cat, entity: entMap[idx] || "", ai: !!aiMap[idx] };
   }).filter(Boolean);
 }
 
@@ -746,6 +785,79 @@ async function generateDigests(cards) {
 }
 
 
+// ─── One story — one card, across categories and runs ─────────────────────
+// Folds card b into a: outlets add up, every link is kept, a direct article
+// link replaces a Google News redirect.
+function absorb(a, b) {
+  a.sources = [...new Set([...(a.sources||[]), ...(b.sources||[])])];
+  const links = new Set((a.raw||[]).map(r => r.link));
+  a.raw = [...(a.raw||[]), ...(b.raw||[]).filter(r => !links.has(r.link))].slice(0, 8);
+  if (/news\.google\.com/i.test(a.link||"") && !/news\.google\.com/i.test(b.link||"")) a.link = b.link;
+  if (!a.entity && b.entity) a.entity = b.entity;
+  if (normTitle(a.description||"") === normTitle(a.title||"") && b.description && normTitle(b.description) !== normTitle(b.title||"")) a.description = b.description;
+}
+
+const stems = t => new Set((t||"").toLowerCase().replace(/ё/g,"е").replace(/^\[перевод\]\s*/,"").match(/[а-яa-z]{4,}/g)?.map(w => w.slice(0,6)) || []);
+const nums  = t => ((t||"").match(/\d+/g) || []).join(",");
+const SAME_STORY = 0.62;
+
+// Same event under slightly different headlines. Deliberately strict: titles
+// must share most word stems, sit within 36 hours and not disagree on numbers
+// ("итоги 25 декабря" and "итоги 26 декабря" are two stories).
+function mergeSimilar(list) {
+  const out = [], meta = [];
+  for (const c of [...list].sort((a,b) => new Date(a.firstSeenAt) - new Date(b.firstSeenAt))) {
+    const t = c.title_ru || c.title, s = stems(t), n = nums(t), at = new Date(c.date).getTime();
+    let hit = -1;
+    if (s.size >= 4) for (let i = 0; i < out.length; i++) {
+      const m = meta[i];
+      if (m.s.size < 4 || Math.abs(m.at - at) > 36 * 3600000 || (m.n && n && m.n !== n)) continue;
+      let both = 0; for (const w of s) if (m.s.has(w)) both++;
+      if (both / (s.size + m.s.size - both) >= SAME_STORY) { hit = i; break; }
+    }
+    if (hit >= 0) absorb(out[hit], c);
+    else { out.push(c); meta.push({ s, n, at }); }
+  }
+  if (out.length < list.length) console.log(`Same story merged: ${list.length - out.length} cards`);
+  return out;
+}
+
+// ─── Descriptions ─────────────────────────────────────────────────────────
+// A front-page scrape gives only the headline. Take the lead from the article
+// itself, a limited number per run; failures leave the card as it was.
+const DESC_PER_RUN = 80;
+const noDesc = c => !c.description || normTitle(c.description).startsWith(normTitle(c.title).slice(0, 60)) && c.description.length < c.title.length + 40;
+function metaContent(html, names) {
+  for (const tag of html.match(/<meta\b[^>]*>/gi) || []) {
+    if (!names.some(n => new RegExp(`(?:property|name)\\s*=\\s*["']?${n}["'\\s>]`, "i").test(tag))) continue;
+    const m = tag.match(/content\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    if (m) return strip(m[1] ?? m[2]);
+  }
+  return "";
+}
+async function fillDescriptions(cards) {
+  const todo = cards.filter(c => noDesc(c) && !c.descTried && /^https?:/.test(c.link||"") && !/news\.google\.com/i.test(c.link)).slice(0, DESC_PER_RUN);
+  const found = [];
+  for (let i = 0; i < todo.length; i += 8) {
+    await Promise.all(todo.slice(i, i + 8).map(async c => {
+      try {
+        const res = await fetchWithTimeout(c.link, { headers: { "User-Agent": "Mozilla/5.0" } }, 7000);
+        c.descTried = 1;
+        if (!res.ok || !/html/i.test(res.headers.get("content-type") || "")) return;
+        const buf = await res.arrayBuffer();
+        const cs = (res.headers.get("content-type") || "").match(/charset=([\w-]+)/i)?.[1] || "utf-8";
+        const d = metaContent(new TextDecoder(cs).decode(buf), ["og:description", "description"]);
+        if (d.length >= 40 && normTitle(d) !== normTitle(c.title)) found.push([c, d.slice(0, 350)]);
+      } catch { /* the card keeps its headline */ }
+    }));
+  }
+  // The same text on several pages is the site's slogan, not a lead.
+  const times = new Map(); found.forEach(([, d]) => times.set(d, (times.get(d) || 0) + 1));
+  const good = found.filter(([, d]) => times.get(d) === 1);
+  good.forEach(([c, d]) => { c.description = d; delete c.description_ru; });
+  console.log(`Descriptions: ${good.length} of ${todo.length} filled`);
+}
+
 async function main() {
   console.log(`[${new Date().toISOString()}] Fetching ${SOURCES.length} sources...`);
 
@@ -783,7 +895,17 @@ async function main() {
   allItems = [...bestByTitle.values()];
   console.log(`Total unique items: ${allItems.length}`);
 
-  const categorized = allItems.length ? await categorizeWithAI(allItems) : [];
+  let previous = [];
+  if (existsSync(OUT_PATH)) {
+    try { previous = JSON.parse(await readFile(OUT_PATH, "utf-8")).cards || []; } catch {}
+  }
+  // Cards stamped "local" only because the model was unavailable: check them by keywords.
+  for (const c of previous) {
+    if (c.cat !== "local" || c.ai || c.entity) continue;
+    const cat = fallbackCat({ title: c.title, description: c.description, link: c.link, tag: (c.sources||[]).find(x => LOCAL_RE[x]) });
+    if (cat !== "local") { c.cat = cat; c.bucket = cat; }
+  }
+  const categorized = await categorizeItems(allItems, previous);
   console.log(`Categorized: ${categorized.length} items`);
 
   // Group by category, dedupe within each via Jaccard
@@ -794,7 +916,7 @@ async function main() {
   const cards = [];
   for (const [cat, items] of Object.entries(byCat)) {
     const groups = groupArticles(items);
-    groups.slice(0, 30).forEach(g => {
+    groups.slice(0, MAX_STORIES_PER_CAT).forEach(g => {
       const sources = [...new Set(g.map(x => x.sourceName))];
       // Display bucket: same classification (cat) everywhere, but Western
       // press gets routed to its own tabs ("Мир" / "Зарубежный лайфстайл")
@@ -823,6 +945,7 @@ async function main() {
         title: g[0].title,
         description: g[0].description,
         cat, bucket, entity: g.map(x=>x.entity).find(Boolean) || "",
+        ...(g.some(x => x.ai) ? { ai: 1 } : {}),
         date: latest.date,
         dateReliable: latest.dateReliable !== false,
         sources, link: g[0].link,
@@ -836,10 +959,7 @@ async function main() {
 
   // Merge with previous run's cards still inside the 48h window (so items
   // stay visible across runs even after they scroll out of "latest fetch")
-  let previous = [], seenLedger = {};
-  if (existsSync(OUT_PATH)) {
-    try { previous = JSON.parse(await readFile(OUT_PATH, "utf-8")).cards || []; } catch {}
-  }
+  let seenLedger = {};
   if (existsSync(SEEN_PATH)) {
     try { seenLedger = JSON.parse(await readFile(SEEN_PATH, "utf-8")).seen || {}; } catch {}
   }
@@ -893,7 +1013,10 @@ async function main() {
     if (prev) {
       c.sources = [...new Set([...(prev.sources||[]), ...(c.sources||[])])];
       if (!c.title_ru && prev.title_ru) c.title_ru = prev.title_ru;
-      if (!c.description_ru && prev.description_ru) c.description_ru = prev.description_ru;
+      if (noDesc(c) && !noDesc(prev)) { c.description = prev.description; c.description_ru = prev.description_ru; }
+      else if (!c.description_ru && prev.description_ru && c.description === prev.description) c.description_ru = prev.description_ru;
+      if (prev.descTried) c.descTried = 1;
+      if (prev.ai && !c.ai) { c.ai = 1; c.cat = prev.cat; c.bucket = prev.bucket; if (!c.entity) c.entity = prev.entity; }
       if (prev.dateReliable && !c.dateReliable) { c.date = prev.date; c.dateReliable = true; }
     }
     // A guessed timestamp must never be refreshed on every run — that is what
@@ -916,17 +1039,19 @@ async function main() {
     if (!keys.length) keys.push("id:" + c.id);   // title too short to key on
     const hit = keys.map(k => collapsed.get(k)).find(Boolean);
     if (hit) {
-      hit.sources = [...new Set([...(hit.sources||[]), ...(c.sources||[])])];
+      absorb(hit, c);
       continue;
     }
     keys.forEach(k => collapsed.set(k, c));
   }
-  const merged = [...new Set(collapsed.values())]
+  const merged = mergeSimilar([...new Set(collapsed.values())]
     .filter(c => !(c.sources||[]).some(s => DEAD_SOURCES.has(s)))
     .filter(c => !(c.title||"").startsWith("![") && !IMG_URL_RE.test(c.link||""))   // cards the old parser built from photos
-    .filter(c => new Date(c.date).getTime() > cutoff)
+    .filter(c => new Date(c.date).getTime() > cutoff))
     .sort((a,b) => new Date(b.firstSeenAt) - new Date(a.firstSeenAt));
   console.log(`Merged: ${merged.length} cards (from ${previous.length} previous + ${cards.length} fresh)`);
+
+  await fillDescriptions(merged);
 
   // Digests run BEFORE translation — only 5 Groq calls total, and they get
   // priority on the rate-limit budget while it's freshest. Translation
@@ -942,7 +1067,7 @@ async function main() {
   // filters on "!title_ru", so any card still missing a translation gets
   // retried every run — including ones that already scrolled out of the
   // source's live RSS feed and would otherwise never get a second attempt.
-  const toTranslate = merged.filter(c => c.needsTranslation && !c.title_ru);
+  const toTranslate = merged.filter(c => c.needsTranslation && (!c.title_ru || (!c.description_ru && !noDesc(c))));
   const TR_CONCURRENT = 5;
   for (let i = 0; i < toTranslate.length; i += TR_CONCURRENT) {
     const batch = toTranslate.slice(i, i + TR_CONCURRENT);
@@ -950,7 +1075,7 @@ async function main() {
       // Google first — it's free, fast (~request), and doesn't compete with
       // categorization/digests for Groq's limited per-minute quota. Groq
       // only picks up whatever Google couldn't handle.
-      let t = await gtranslate(card.title, "ru");
+      let t = card.title_ru || await gtranslate(card.title, "ru");
       if (!t) t = await groqTranslate(card.title, "ru");
       if (t) card.title_ru = t;
       let s = await gtranslate(card.description, "ru");

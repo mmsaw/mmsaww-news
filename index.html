@@ -216,6 +216,21 @@ span.srcfbtn.err.on {
 }
 
 /* Mobile tweaks */
+.qrow { display:flex; align-items:center; gap:8px; padding:6px 20px; }
+.qinput { flex:1; min-width:0; max-width:420px; font:16px var(--ui); padding:6px 12px; color:var(--text);
+  background:var(--bg); border:1px solid var(--border); border-radius:18px; outline:none; }
+.qinput:focus { border-color:var(--accent); }
+.qfilters { display:none; }
+.cdesc { font-size:13px; line-height:1.45; color:var(--text2); margin-bottom:8px; display:-webkit-box;
+  -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+.issue-sec { margin:6px 0; } .issue-sec summary { cursor:pointer; font-weight:600; padding:4px 0; }
+.siri-body a { color:var(--accent2); }
+@media (max-width: 700px) {
+  .qrow { padding:6px 14px; }
+  .qfilters { display:block; font-size:13px !important; padding:7px 14px !important; }
+  .filterbar:not(.open) .filterbar-row1, .filterbar:not(.open) .filterbar-row2 { display:none; }
+  .card { height:auto !important; }
+}
 @media (max-width: 600px) {
   .filterbar-row1 { padding: 0 10px; }
   .filterbar-row2 { padding: 0 10px; }
@@ -424,6 +439,7 @@ span.srcfbtn.err.on {
 .card{transition:box-shadow .15s,border-color .15s}
 .card.expanded{border-color:var(--accent)!important;box-shadow:0 4px 20px rgba(0,0,0,.09)!important;transform:none!important;height:auto;overflow:visible}
 .card.expanded .ctitle{-webkit-line-clamp:unset;overflow:visible}
+.card.expanded .cdesc{display:none}
 [data-theme=dark] .card.expanded{box-shadow:0 4px 20px rgba(0,0,0,.4)!important}
 
 /* Expand section lives inside the card */
@@ -563,7 +579,7 @@ span.srcfbtn.err.on {
   padding:0 18px;
 }
 .siri-body.open {
-  max-height:400px; padding:0 18px 16px;
+  max-height:70vh; padding:0 18px 16px;
   overflow-y:auto; -webkit-overflow-scrolling:touch;
 }
 .siri-body p { margin:5px 0; }
@@ -890,6 +906,11 @@ button:focus-visible, a:focus-visible, .card:focus-visible, .fbtn:focus-visible 
 
 <!-- UNIFIED FILTER BAR -->
 <div class="filterbar" id="filterbar">
+
+  <div class="qrow">
+    <input class="qinput" id="qinput" type="search" placeholder="Поиск по новостям" aria-label="Поиск по новостям" oninput="setQuery(this.value)">
+    <button class="fbtn qfilters" id="filters-btn" aria-expanded="false" onclick="toggleFilters()">Фильтры</button>
+  </div>
 
   <!-- Row 1: Press filter + Period filter -->
   <div class="filterbar-row1">
@@ -1304,8 +1325,13 @@ async function loadNews() {
   try {
     // Cache-bust so a manual refresh always sees the latest committed data,
     // not a stale copy the browser or GitHub Pages CDN is still holding
-    const res = await fetch("./data/news.json?t=" + Date.now());
+    const [res, issue] = await Promise.all([
+      fetch("./data/news.json?t=" + Date.now()),
+      // Latest checked release (also sent to Telegram); optional — without it the old digest is shown
+      fetch("./data/digest.json?t=" + Date.now()).then(r => r.ok ? r.json() : null).catch(() => null),
+    ]);
     if (!res.ok) throw new Error("HTTP " + res.status);
+    state.issue = issue && Date.now() - new Date(issue.at).getTime() < 36 * 3600000 ? issue : null;
     const data = await res.json();
 
     state.cards = (data.cards || []).map(c => ({
@@ -1501,7 +1527,9 @@ function renderTrending() {
 // ── Filter helpers ───────────────────────────────────────────────────────────
 function visibleCards(allCards) {
   let cards = allCards;
-  if (state.timeFilter === "today") {
+  const q = (state.query || "").trim().toLowerCase().replace(/ё/g, "е");
+  if (q) cards = cards.filter(c => `${c.title} ${c.title_ru || ""} ${c.summary || ""} ${c.summary_ru || ""} ${c.entity || ""}`.toLowerCase().replace(/ё/g, "е").includes(q));
+  if (q) { /* a search looks through every date */ } else if (state.timeFilter === "today") {
     // Today: from 00:00 today to 23:59 today
     const start = new Date(); start.setHours(0,0,0,0);
     const end   = new Date(); end.setHours(23,59,59,999);
@@ -1532,6 +1560,15 @@ function visibleCards(allCards) {
     cards = cards.filter(c => !(c.sources || []).some(s => mutedSources.has(s)));
   }
   return cards;
+}
+function setQuery(v) {
+  state.query = v;
+  clearTimeout(setQuery.t);
+  setQuery.t = setTimeout(renderContent, 200);
+}
+function toggleFilters() {
+  const open = document.getElementById("filterbar").classList.toggle("open");
+  document.getElementById("filters-btn").setAttribute("aria-expanded", open);
 }
 function toggleSavedFilter() {
   haptic(6);
@@ -1740,6 +1777,12 @@ function translatedLink(link, sourceName) {
   return link;
 }
 
+// A lead worth showing: more than the headline repeated
+function hasLead(title, text) {
+  const n = s => (s || "").toLowerCase().replace(/[^а-яёa-z0-9]/g, "");
+  return !!text && n(text).length > 30 && !(n(text).startsWith(n(title).slice(0, 50)) && n(text).length < n(title).length + 30);
+}
+
 function cardHTML(item) {
   const cat  = CATEGORIES.find(c=>c.id===item.cat) || CATEGORIES[1];
   const sc   = arguments[1] || getSubcat(item);
@@ -1776,9 +1819,10 @@ function cardHTML(item) {
   return `<div class="card" id="card-${item.id}" style="--acc:${cat.color}" onclick="toggleArticle('${item.id}')">
     <div class="ch">
       <div class="ctags">${catBadge}${tagBadge}${entityChip}${synthBadge}${srcCnt}${transLabel}</div>
-      <span class="ctime"${item.dateReliable === false ? ' title="Точное время публикации неизвестно — источник его не сообщает"' : ''}>${savedStar}${item.dateReliable === false ? "Нет данных" : formatTime(item.date)}</span>
+      <span class="ctime"${item.dateReliable === false ? ' title="Источник не сообщает время публикации; показано, когда новость попала в ленту"' : ''}>${savedStar}${item.dateReliable === false ? "≈ " + formatTime(item.firstSeenAt) : formatTime(item.date)}</span>
     </div>
     <h3 class="ctitle">${escHtml(dTitle)}${item.isNew ? '<span class="card-new-badge">NEW</span>' : ""}</h3>
+    ${hasLead(dTitle, dSummary) ? `<p class="cdesc">${escHtml(decodeEntities(dSummary))}</p>` : ""}
     ${perspHTML}
     ${chips ? `<div class="csrcs">${chips}</div>` : ""}
     <div class="card-expand" id="expand-${item.id}">
@@ -1824,6 +1868,7 @@ function decodeEntities(str) {
     .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
     .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(n))
     .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h,16)))
+    .replace(/&(laquo|raquo|mdash|ndash|hellip|ldquo|rdquo|bdquo|lsquo|rsquo|apos|rub|deg|times|shy);/g, (_, n) => ({laquo:"«",raquo:"»",mdash:"—",ndash:"–",hellip:"…",ldquo:"“",rdquo:"”",bdquo:"„",lsquo:"‘",rsquo:"’",apos:"'",rub:"₽",deg:"°",times:"×",shy:""})[n])
     .replace(/ {2,}/g, " ").trim();
 }
 
@@ -2235,6 +2280,20 @@ function regenSentiment() {
   loadNews();
 }
 
+// The latest release: key points plus sections on "Все", one section on a category tab
+function issueHTML(cat) {
+  const issue = state.issue;
+  if (!issue || !Array.isArray(issue.sections)) return "";
+  const link = s => /^https?:\/\//.test(s.url || "") ? ` <a href="${escHtml(s.url).replace(/"/g,"&quot;")}" target="_blank" rel="noopener">${escHtml(s.label || "Источник")}</a>` : "";
+  const items = sec => (sec.items || []).map(i => `<p><b>${escHtml(i.title)}.</b> ${escHtml(i.text)}${(i.sources || []).map(link).join(" ·")}</p>`).join("");
+  if (cat !== "all") {
+    const sec = issue.sections.find(s => s.key === (cat === "world" ? "international" : cat));
+    return sec ? items(sec) : "";
+  }
+  return (issue.brief || []).map(b => `<p>• ${escHtml(b)}</p>`).join("") +
+    issue.sections.map(s => `<details class="issue-sec"><summary>${escHtml(s.label)}</summary>${items(s)}</details>`).join("");
+}
+
 // Shows whichever pre-computed digest matches the current category tab —
 // this used to be a live per-reader Groq call; now it's instant, since the
 // server already generated one digest per category during collection.
@@ -2251,6 +2310,17 @@ function displayDigest(filterCat) {
     finance:"Финансы · вчера", tech:"Технологии · вчера",
     lifestyle:"Лайфстайл · вчера", local:"Локальное · вчера" };
   if (titleEl) titleEl.textContent = catNames[cat] || "Резюме за вчера";
+
+  const issueHtml = issueHTML(cat);
+  if (issueHtml) {
+    if (titleEl) titleEl.textContent = "Выпуск · " + state.issue.label;
+    wrap.style.display = "";
+    wrap.classList.add("idle");
+    body.innerHTML = issueHtml;
+    if (badge) { badge.textContent = ""; badge.className = "siri-badge"; }
+    if (regen) regen.style.display = "";
+    return;
+  }
 
   const digest = state.digests[cat];
   wrap.style.display = "";
