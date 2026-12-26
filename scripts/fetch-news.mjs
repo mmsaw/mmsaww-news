@@ -178,7 +178,7 @@ const SOURCES = [
       "JINA:https://www.forbes.ru/novosti",
       "https://www.forbes.ru/rss/news",
       "https://www.forbes.ru/rss",
-      "https://news.google.com/rss/search?q=Forbes+Россия&hl=ru&gl=RU&ceid=RU:ru",
+      "https://news.google.com/rss/search?q=site:forbes.ru+when:2d&hl=ru&gl=RU&ceid=RU:ru",
       "JINA:https://t.me/s/forbesrussia",
     ], name:"Forbes RU", country:"ru" },
   { urls: [
@@ -207,16 +207,17 @@ const SOURCES = [
     ], name:"Al Jazeera", country:"west" },
   { urls: [
       "JINA:https://www.politico.com/",
-      "https://news.google.com/rss/search?q=when:1d+allinurl:politico.com&hl=en&gl=US&ceid=US:en",
+      "https://rss.politico.com/politics-news.xml",
+      "https://news.google.com/rss/search?q=site:politico.com+when:1d&hl=en&gl=US&ceid=US:en",
       "https://www.politico.eu/feed/",
     ], name:"Politico", country:"west", maxAgeDays:2 },
   { urls: [
       "JINA:https://www.reuters.com/world/",
-      "https://news.google.com/rss/search?q=when:1d+allinurl:reuters.com&hl=en&gl=US&ceid=US:en",
+      "https://news.google.com/rss/search?q=site:reuters.com+when:1d&hl=en&gl=US&ceid=US:en",
     ], name:"Reuters", country:"west", maxAgeDays:2 },
   { urls: [
       "JINA:https://apnews.com/",
-      "https://news.google.com/rss/search?q=when:1d+allinurl:apnews.com&hl=en&gl=US&ceid=US:en",
+      "https://news.google.com/rss/search?q=site:apnews.com+when:1d&hl=en&gl=US&ceid=US:en",
     ], name:"AP", country:"west", maxAgeDays:2 },
   { urls: [
       "JINA:https://habr.com/ru/all/",
@@ -416,13 +417,30 @@ async function fetchJinaOne(targetUrl, src) {
   return items;
 }
 
-function parseJinaMarkdown(text, src, targetUrl) {
+// Listing pages wrap a photo and its headline in one link:
+//   [![Image 13: Headline](photo.jpg) Headline Lead](article)
+// Read naively, the photo's own "(photo.jpg)" is taken for the article URL.
+// Unfold it to a plain [Headline](article) before looking for links.
+const IMG_LINK_RE = /\[!\[([^\]]*)\]\([^)]*\)([^\]]*)\]\((https?:\/\/[^)\s]+)(?:\s+"([^"]*)")?\)/g;
+const IMG_URL_RE  = /\.(?:jpe?g|png|webp|gif|svg)(?:[?#]|$)/i;
+function unfoldImageLinks(text) {
+  return text.replace(IMG_LINK_RE, (_, alt, rest, link, hint) => {
+    const caption = alt.replace(/^Image \d+:?\s*/, "").trim();
+    const title = [hint, caption, rest].map(s => (s || "").replace(/\s+/g, " ").trim()).find(s => s.length >= 20) || "";
+    return `[${title}](${link})`;
+  });
+}
+
+function parseJinaMarkdown(rawText, src, targetUrl) {
+  const text = unfoldImageLinks(rawText);
   const domain = new URL(targetUrl).hostname.replace("www.", "");
   const out = [], seen = new Set();
   const linkRe = /(?<!!)\[([^\]]{15,200})\]\((https?:\/\/[^)]+)\)/g;
   let m;
   while ((m = linkRe.exec(text)) !== null && out.length < 30) {
-    const [, rawTitle, link] = m;
+    const [, rawTitle, rawLink] = m;
+    const link = rawLink.split(/\s/)[0];   // drop an optional "tooltip" after the URL
+    if (rawTitle.startsWith("![") || IMG_URL_RE.test(link)) continue;   // a picture, not an article
     try { if (!new URL(link).hostname.includes(domain)) continue; } catch { continue; }
     const title = rawTitle
       .replace(/\s+/g, " ")
@@ -517,6 +535,7 @@ function parseRSSXML(xml, src) {
   return out;
 }
 
+const MAX_PER_SOURCE = 25;
 async function fetchSource(src) {
   const urlList = src.urls || [];
   const jinaUrls = urlList.filter(u => u.startsWith("JINA:")).map(u => u.slice(5));
@@ -535,13 +554,21 @@ async function fetchSource(src) {
   ));
 
   if (!attempts.length) return { items: [], errors: ["no urls configured"] };
-  try {
-    const items = await Promise.any(attempts);
-    return { items, errors: [] };
-  } catch (aggErr) {
-    const errors = [...new Set((aggErr.errors||[]).map(String))].slice(0,3);
-    return { items: [], errors };
+  // Combine every address that answered instead of only the fastest one: they
+  // cover different stories. Direct links and real dates go first, then newest;
+  // the cap keeps the categorisation quota where it was with a single address.
+  const settled = await Promise.allSettled(attempts);
+  const errors = [...new Set(settled.filter(r => r.status === "rejected").map(r => String(r.reason)))].slice(0,3);
+  const score = it => (it.dateReliable ? 2 : 0) + (/news\.google\.com/i.test(it.link) ? 0 : 1);
+  const best = new Map();
+  for (const it of settled.flatMap(r => r.status === "fulfilled" ? r.value : [])) {
+    const key = normTitle(it.title) || it.link;
+    if (!best.has(key) || score(it) > score(best.get(key))) best.set(key, it);
   }
+  const items = [...best.values()]
+    .sort((a,b) => score(b) - score(a) || new Date(b.date) - new Date(a.date))
+    .slice(0, MAX_PER_SOURCE);
+  return { items, errors: items.length ? [] : errors };
 }
 
 // ─── Groq helpers ──────────────────────────────────────────────────────────
@@ -896,6 +923,7 @@ async function main() {
   }
   const merged = [...new Set(collapsed.values())]
     .filter(c => !(c.sources||[]).some(s => DEAD_SOURCES.has(s)))
+    .filter(c => !(c.title||"").startsWith("![") && !IMG_URL_RE.test(c.link||""))   // cards the old parser built from photos
     .filter(c => new Date(c.date).getTime() > cutoff)
     .sort((a,b) => new Date(b.firstSeenAt) - new Date(a.firstSeenAt));
   console.log(`Merged: ${merged.length} cards (from ${previous.length} previous + ${cards.length} fresh)`);
