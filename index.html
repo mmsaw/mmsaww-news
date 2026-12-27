@@ -166,7 +166,7 @@ const edPage=()=>`<div class="w head"><h1>${E(edName())}</h1></div><div class="w
 const savedPage=()=>{const v=saved.map(l=>all.find(x=>x.l===l)||kept[l]).filter(Boolean);return `<div class="w head"><h1>Сохранённое</h1></div>${grid(v)||'<p class="w none">Пока пусто. Откройте новость и нажмите «Сохранить».</p>'}`};
 const srcPage=()=>{const v=[...new Set([...(D.cards||[]).flatMap(c=>c.sources||[]),...mute])].sort();return `<div class="w head"><h1>Источники</h1></div><p class="w none" style="padding-block:0 24px">Снимите отметку, и новости издания пропадут из ленты на этом устройстве.</p><div class="w srcs">${v.map((n,i)=>`<label><input type="checkbox" id="src-${i}" data-src="${E(n)}" ${mute.includes(n)?'':'checked'}>${E(NAME[n]||n)}</label>`).join('')}</div>`};
 const seek=q=>{const w=q.toLowerCase().split(/\s+/),v=all.filter(x=>{const t=(x.t+' '+x.d+' '+x.o+' '+names(x)).toLowerCase();return w.every(y=>t.includes(y))});return `<div style="padding-top:32px">${grid(v)||`<p class="w none">По запросу «${E(q)}» ничего нет.</p>`}</div>`};
-const build=()=>{all=(D.cards||[]).filter(c=>!JUNK.test(c.title_ru||c.title||'')&&!(c.sources||[]).every(s=>mute.includes(s))).map(card).filter(x=>x.t.length>12).sort((a,b)=>b.at.localeCompare(a.at));
+const build=()=>{all=(D.cards||[]).filter(c=>!JUNK.test(c.title_ru||c.title||'')&&!(c.sources||[]).every(s=>mute.includes(s))).map(card).filter(x=>x.t.length>12&&!JUNK.test(x.t)).sort((a,b)=>b.at.localeCompare(a.at));
  by=Object.fromEntries(K.map(k=>[k,all.filter(x=>x.k===k)]))};
 const num=(v,d=2)=>v.toLocaleString('ru-RU',{minimumFractionDigits:d,maximumFractionDigits:d});
 const rate=(n,v,c)=>`<span>${E(n)} <b>${v}</b>${c==null||isNaN(c)?'':' '+(c>=.05?'↑':c<=-.05?'↓':'')+num(Math.abs(c),1)+'%'}</span>`;
