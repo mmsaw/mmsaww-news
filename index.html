@@ -49,7 +49,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7}
 .hero{display:grid;grid-template-columns:minmax(0,2.15fr) minmax(0,1fr);gap:36px;padding-block:32px 48px}
 .hero .ph{aspect-ratio:16/9}.hero h1{font-size:clamp(36px,5vw,62px);line-height:1;margin-top:22px}.hero .n p{font-size:19px;max-width:44em;-webkit-line-clamp:5}
 .side{border-left:1px solid var(--line);padding-left:28px}.side h2{font-size:24px;margin-bottom:18px}
-.side .t{display:grid;grid-template-columns:52px 1fr}.side time{font:600 17px/1.3 var(--h);color:var(--blue);font-variant-numeric:tabular-nums}.side .t .m{grid-column:2;margin-top:5px}
+.side .l{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:12px}.side .t{display:grid;grid-column:1/-1;grid-template-columns:72px minmax(0,1fr);grid-template-columns:subgrid}.side time{white-space:nowrap}.side time{font:600 17px/1.3 var(--h);color:var(--blue);font-variant-numeric:tabular-nums}.side .t .m{grid-column:2;margin-top:5px}
 /* выпуск */
 .day{background:#0c0c0d;color:#fff}.day .w{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,3fr);gap:36px;padding-block:40px 44px}
 .day h2{font-size:30px}.day .m{color:#a0a0a5}.day ul{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px}.day li{font:500 20px/1.3 var(--h);border-top:1px solid #56565a;padding-top:14px}
@@ -120,15 +120,20 @@ const store=(k,v)=>{try{if(v===undefined)return JSON.parse(localStorage.getItem(
 /* данные прежней версии сайта: сохранённое и скрытые источники */
 let saved=store('mmsaww_saved_v1')||[],kept=store('mmsaww_saved_cards')||{},mute=store('mmsaww_muted_sources_v1')||[];
 let all=[],by={},D={},ED=null,press='all',limit=24,loaded=0,fail=false;
-const JUNK=/^(Заголовки новостей|Выпуск газеты|Из свежей почты|Викторина|!\[|https?:)/i;
-const clean=t=>(t||'').replace(/&laquo;/g,'«').replace(/&raquo;/g,'»').replace(/&mdash;/g,'—').replace(/&nbsp;/g,' ').replace(/^\[Перевод\]\s*/i,'').replace(/\s+[-–—|]\s+(Kommersant|Коммерсантъ?|Forbes\.ru|Reuters|AP News|BBC|Politico|РБК)\.?$/i,'').replace(/\s+[А-ЯЁ][а-яё]+ \d\d\.\d\d\.\d{4}, \d\d:\d\d$/,'').replace(/"([^"]+)"/g,'«$1»').replace(/ ([—–]) /g,'\u00a0$1 ').trim();
+const JUNK=/^(Последние новости\.?$|Заголовки новостей|Выпуск газеты|Из свежей почты|Викторина|!\[|https?:)/i;
+const clean=t=>(t||'').replace(/&laquo;/g,'«').replace(/&raquo;/g,'»').replace(/&mdash;/g,'—').replace(/&nbsp;/g,' ').replace(/^\[Перевод\]\s*/i,'').replace(/\s+[-–—|]\s+(Kommersant|Коммерсантъ?|Forbes\.ru|Reuters|AP News|BBC|Politico|РБК)\.?$/i,'').replace(/\s+(?:Лента новостей|Медиа и Телеком|[А-ЯЁ][а-яё]+) \d\d\.\d\d\.\d{4}, \d\d:\d\d$/,'').replace(/^(.{3,60}?)\s*\d\d:\d\d\s*\1\s*(?=\S)/,'').replace(/"([^"]+)"/g,'«$1»').replace(/ ([—–]) /g,'\u00a0$1 ').trim();
 const key=s=>s.toLowerCase().replace(/[^а-яёa-z0-9]/g,'');
 /* с главных страниц к заголовку прилипают описание, время и рубрика */
 const split=t=>{t=t.replace(/[.\s]+(Только что|\d+ (?:минут\S*|час\S*|дн\S*|день) назад)(?=[\s.]|$).*$/i,'').replace(/^(.{30,}?)\s+\/\/\s+.*$/,'$1');const m=t.length>95&&t.match(/^(.{25,}?[^А-ЯA-Z\s.][.!?…])\s+(?=[А-ЯЁA-Z«])(.+)$/);return m?[m[1].replace(/\.$/,''),m[2]]:[t.replace(/([^.])\.$/,'$1'),'']};
+/* дата без часа приходит полуднем UTC и всплывала выше свежих: берём час из заголовка, иначе не позже первой встречи; n — час неизвестен */
+const stamp=c=>{if(!c.dateReliable)return {at:c.firstSeenAt||c.date,ok:false};if(!/T(00|12):00:00/.test(c.date))return {at:c.date,ok:true};
+ const t=c.title||'',f=t.match(/(\d\d)\.(\d\d)\.(\d{4}), (\d\d:\d\d)$/),m=t.match(/^(.{3,60}?)\s*(\d\d:\d\d)\s*\1/),q=f?`${f[3]}-${f[2]}-${f[1]}T${f[4]}`:m?c.date.slice(0,10)+'T'+m[2]:'',z=q&&new Date(q+':00+03:00');
+ if(z&&!isNaN(z)&&z<=Date.now()+H/4)return {at:z.toISOString(),ok:true};
+ return {at:c.firstSeenAt&&c.firstSeenAt<c.date?c.firstSeenAt:c.date,ok:true,n:1}};
 const card=c=>{const [t,rest]=split(clean(c.title_ru||c.title));let d=clean(c.description_ru||c.description);if(rest&&(d.length<50||key(d).startsWith(key(t).slice(0,50))))d=rest;if(key(d).startsWith(key(t).slice(0,50))&&d.length<t.length+60||d.length<50)d='';if(d&&!/[.!?…»)]$/.test(d))d=d.replace(/\s+\S*$/,'')+'…';
  const raw=(c.raw||[]).filter(r=>r.link),s=[];for(const r of raw.length?raw:[{sourceName:c.sources?.[0],link:c.link}])if(!s.some(x=>x.n===r.sourceName))s.push({n:r.sourceName,u:r.link});
- return {id:c.id,t,d,s,k:N[c.bucket]?c.bucket:'other',at:c.dateReliable?c.date:c.firstSeenAt||c.date,ok:c.dateReliable,p:/^https:/.test(c.image||'')?c.image:'',l:c.link,o:c.title_ru&&c.title_ru!==c.title?c.title:'',e:c.entity}};
-const when=x=>{if(/T(00|12):00:00/.test(x.at)&&x.ok)return day(x.at)===day(Date.now())?'сегодня':new Date(x.at).toLocaleDateString('ru-RU',{day:'numeric',month:'long',...TZ});const d=new Date(x.at);return day(d)===day(Date.now())?(x.ok?'':'≈ ')+d.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',...TZ}):d.toLocaleDateString('ru-RU',{day:'numeric',month:'long',...TZ})};
+ return {id:c.id,t,d,s,k:N[c.bucket]?c.bucket:'other',...stamp(c),p:/^https:/.test(c.image||'')?c.image:'',l:c.link,o:c.title_ru&&c.title_ru!==c.title?c.title:'',e:c.entity}};
+const when=x=>{if(x.n)return day(x.at)===day(Date.now())?'сегодня':new Date(x.at).toLocaleDateString('ru-RU',{day:'numeric',month:'long',...TZ});const d=new Date(x.at);return day(d)===day(Date.now())?(x.ok?'':'≈ ')+d.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',...TZ}):d.toLocaleDateString('ru-RU',{day:'numeric',month:'long',...TZ})};
 const names=x=>x.s.map(s=>NAME[s.n]||s.n).join(', ');
 const meta=x=>`<span class="m">${E(names(x)+' · '+when(x))}</span>`;
 /* зарубежные издания открываем сразу в переводе */
@@ -148,7 +153,7 @@ const best=v=>[...v].sort((a,b)=>rank(b)-rank(a));
 const edName=()=>({утро:'Утренний',вечер:'Вечерний',день:'Дневной'}[ED.label.split(', ').pop()]||'Последний')+' выпуск';
 const edition=()=>ED?`<section class="day"><div class="w"><div><h2>${E(edName())}</h2><span class="m">${E(ED.label.split(',')[0])}</span><a class="btn" href="#edition">Весь выпуск</a></div><ul>${ED.brief.map(t=>`<li>${E(t)}</li>`).join('')}</ul></div></section>`:'';
 const home=()=>{const hot=best(all.filter(x=>x.p&&x.d&&['world','geopolitics','finance','tech'].includes(x.k)&&Date.now()-new Date(x.at)<14*H)),h=hot[0]||best(all.filter(x=>x.p))[0]||all[0];
- const c={},pick=[];for(const x of all){if(x===h||(c[x.k]=(c[x.k]||0)+1)>2)continue;pick.push(x);if(pick.length===6)break}
+ const c={},pick=[];for(const x of [...all.filter(x=>!x.n),...all.filter(x=>x.n)]){if(x===h||(c[x.k]=(c[x.k]||0)+1)>2)continue;pick.push(x);if(pick.length===6)break}
  return `<div class="w hero"><a class="n" href="#story-${E(h.id)}">${img(h.p,'',1)}<h1>${E(h.t)}</h1>${h.d?`<p>${E(h.d)}</p>`:''}${meta(h)}</a><aside class="side"><h2>Последние новости</h2><div class="l">${pick.map(x=>`<a class="n t" href="#story-${E(x.id)}"><time>${E(when(x).replace('≈ ',''))}</time><h3>${E(x.t)}</h3><span class="m">${N[x.k]}</span></a>`).join('')}</div></aside></div>${edition()}`+K.map(k=>{const v=best(by[k].filter(x=>x!==h)).slice(0,24);return v.length?`<section class="w s"><div class="hd"><h2><a href="${url(k)}">${N[k]}</a></h2><a href="${url(k)}">Весь раздел</a></div>${lay(LAY[k],v)}</section>`:''}).join('')};
 const grid=(v,q)=>v.length?`<div class="w s" style="padding-top:0"><div class="g C">${v.slice(0,limit).map(x=>tile(x)).join('')}</div>${v.length>limit?'<div class="more"><button class="btn" data-more>Показать ещё</button></div>':''}</div>`:'';
 /* сводка раздела, которую ИИ составляет при сборе ленты */
