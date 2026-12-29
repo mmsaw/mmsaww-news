@@ -772,7 +772,24 @@ function sameMeaning(was, now) {
   const low = now.toLowerCase(), names = was.replace(/\s[-–—]\s[^-–—]{2,20}$/, "").match(/(?<=[а-яёa-z,»]\s[«]?)[А-ЯЁA-Z][а-яёa-z]{3,}/g) || [];
   return names.every(n => low.includes(n.toLowerCase().slice(0, Math.max(4, n.length - 3))));
 }
+// Частые обороты меняем точным правилом, без модели: «удар убил 4 человека» → «удар привёл к гибели 4 человек»
+const CAUSE = "(?:удары?|атак[аи]|обстрелы?|обломки|взрывы?|шторм|ураган|наводнени[ея]|землетрясени[ея]|пожары?|жара|давка|лавина|авария|крушение|ракет[аы]|дроны?|беспилотники?)";
+const VICTIM = "(?=(?:(?:по меньшей мере|по крайней мере|не менее|как минимум|минимум|более|около) )?(?:\\d+|одного|двух|двоих|троих|трех|трёх|четырех|четырёх|пятерых|реб[её]нка|детей|человека|людей|женщин|мужчин|зрителей|мирных|нескольких|десятки)(?![а-яё]))";
+const KILL_RE = new RegExp(`((?:^|[:;,.!?–—-] ?)(?:[а-яё-]+ )?${CAUSE}(?: (?!(?:и|но|а|которые|который|где)(?![а-яё]))[а-яёa-z«»-]+){0,5} )(убил|убила|убило|убили|убивает|убивают) ${VICTIM}`, "gi");
+const LED = { убил: "привёл", убила: "привела", убило: "привело", убили: "привели", убивает: "приводит", убивают: "приводят" };
+const soften = t => (t || "")
+  .replace(/(?<![а-яё])(р)усск(ий|ая|ое|ие|их|ого|ой|ую|им|ими|ому|ом)(?= (?:удар|атак|войск|ракет|дрон))/gi, (_, a, e) => (a === "Р" ? "Р" : "р") + "оссийск" + e)
+  .replace(KILL_RE, (_, head, v) => `${head}${LED[v.toLowerCase()]} к гибели `)
+  .replace(/(к гибели (?:[а-яё]+ ){0,3}(?:\d*[02-9])?[2-4]) человека(?![а-яё])/gi, "$1 человек");
+// Модель правит слова, а не пересказывает: больше половины слов исходного перевода должны остаться
+const toneStems = t => (t.toLowerCase().match(/[а-яёa-z]{4,}/g) || []).map(w => w.slice(0, 4));
+const closeTo = (was, now) => { const a = toneStems(was), b = toneStems(now); return a.filter(w => b.includes(w)).length >= a.length * 0.6 && b.filter(w => !a.includes(w)).length <= 5; };
 async function neutralize(cards) {
+  let ruled = 0;
+  for (const c of cards) if (c.needsTranslation) for (const k of ["title_ru", "description_ru"]) {
+    const t = soften(c[k]); if (c[k] && t !== c[k]) { c[k] = t; ruled++; }
+  }
+  console.log(`Tone: ${ruled} fixed by rule`);
   const bad = c => HARSH_RE.test(c.title_ru || "") || HARSH_RE.test(c.description_ru || "");
   const todo = cards.filter(c => c.needsTranslation && (c.toneTried || 0) < 3 && bad(c)).slice(0, 40);
   let done = 0;
@@ -790,9 +807,9 @@ async function neutralize(cards) {
     let out = []; try { out = JSON.parse((d?.choices?.[0]?.message?.content || "").match(/\[[\s\S]*\]/)[0]); } catch {}
     if (!d) { console.log("Tone: Groq не ответил, повтор при следующем сборе"); break; }
     batch.forEach((c, k) => {
-      c.toneTried = (c.toneTried || 0) + 1; c.toneV = 2;
+      c.toneTried = (c.toneTried || 0) + 1; c.toneV = 3;
       const r = Array.isArray(out) && out.find(x => x && x.i === k); if (!r) return;
-      const ok = (was, now) => HARSH_RE.test(was || "") && typeof now === "string" && now.trim().length > 10 && now.length < was.length * 1.7 + 40 && sameNumbers(was, now) && sameMeaning(was, now) && !HARSH_RE.test(now);
+      const ok = (was, now) => HARSH_RE.test(was || "") && typeof now === "string" && now.trim().length > 10 && now.length < was.length * 1.7 + 40 && sameNumbers(was, now) && sameMeaning(was, now) && closeTo(was, now) && !HARSH_RE.test(now);
       if (ok(c.title_ru, r.t)) { c.title_ru = r.t.trim(); done++; }
       if (ok(c.description_ru, r.s)) c.description_ru = r.s.trim();
     });
@@ -1172,7 +1189,7 @@ async function main() {
   // retried every run — including ones that already scrolled out of the
   // source's live RSS feed and would otherwise never get a second attempt.
   // Первая версия смягчения (29.12) местами теряла смысл: такие карточки переводим заново
-  for (const c of merged) if (c.toneTried && c.toneV !== 2) { delete c.title_ru; delete c.description_ru; delete c.toneTried; }
+  for (const c of merged) if (c.toneTried && c.toneV !== 3) { delete c.title_ru; delete c.description_ru; delete c.toneTried; }
   const toTranslate = merged.filter(c => c.needsTranslation && (!c.title_ru || (!c.description_ru && !noDesc(c))));
   const TR_CONCURRENT = 5;
   for (let i = 0; i < toTranslate.length; i += TR_CONCURRENT) {
